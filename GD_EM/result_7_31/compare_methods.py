@@ -45,12 +45,12 @@ CONFIG_LABELS = {
     'G|a':     'G, a',
     'G|q':     'G, q',
     'G|a|q':   'G, a, q',
-    'G|a|q|c': 'G, a, q, c',
+    # 'G|a|q|c': 'G, a, q, c',
 }
 METHOD_FILE_PREFIX = {
     'x':     'results_stage',       # states only
-    'u_bar': 'result_new_ubar/results_u_bar_stage', # aggregate minor control observed
-    'u':     'results_u_stage',     # per-agent control observed
+    'u_bar': '../result_new_ubar/results_u_bar_stage', # aggregate minor control observed
+    # 'u':     'results_u_stage',     # per-agent control observed
 }
 METHOD_COLORS = {
     'x':     "#2a78d6",  # blue
@@ -64,10 +64,12 @@ METHOD_STYLE = {
 }
 METHOD_LABELS = {
     'x':     'X only',
-    'u_bar': 'u_bar observed',
+    'u_bar': r'$\bar{u}$ observed',
     'u':     'u observed',
 }
-METHOD_ORDER = ['x', 'u_bar', 'u']
+METHOD_ORDER = ['x', 'u_bar'
+                # , 'u'
+                ]
 PARAM_ORDER = ['G', 'a', 'q', 'c']
 
 
@@ -96,6 +98,8 @@ def load_method(results_dir, method):
 def summarize(df):
     rows = []
     for (unknown_params, G_true, method), g in df.groupby(['unknown_params', 'G_true', 'method']):
+        if unknown_params not in CONFIG_LABELS:
+            continue
         unknown = unknown_params.split('|')
         row = {
             'unknown_params': unknown_params,
@@ -103,6 +107,7 @@ def summarize(df):
             'method': method,
             'n_seeds': len(g),
             'accuracy': g['correct'].mean(),
+            'accuracy_se': float(np.sqrt(g['correct'].mean() * (1 - g['correct'].mean()) / len(g))),
             'mean_steps': g['n_steps'].mean(),
             'mean_wall_time': g['wall_time_sec'].mean(),
         }
@@ -125,7 +130,7 @@ def summarize(df):
     return summary
 
 
-def _plot_summary_metric(summary, column, ylabel, title, out_path, ylim=None):
+def _plot_summary_metric(summary, column, ylabel, title, out_path, ylim=None, yerr_column=None):
     """Small multiples: one subplot per config (2x2 grid), each showing all
     three methods as separate lines (color = method). Replaces the earlier
     single-axes version (one line per config x method, 12 lines total,
@@ -145,8 +150,13 @@ def _plot_summary_metric(summary, column, ylabel, title, out_path, ylim=None):
             if s.empty:
                 continue
             style = METHOD_STYLE[method]
-            ax.plot(s['G_true'], s[column], color=METHOD_COLORS[method], linewidth=2.5,
-                     markersize=9, label=METHOD_LABELS[method], **style)
+            if yerr_column is not None:
+                ax.errorbar(s['G_true'], s[column], yerr=s[yerr_column], color=METHOD_COLORS[method],
+                             linewidth=2.5, markersize=9, capsize=4, elinewidth=1.3,
+                             label=METHOD_LABELS[method], **style)
+            else:
+                ax.plot(s['G_true'], s[column], color=METHOD_COLORS[method], linewidth=2.5,
+                         markersize=9, label=METHOD_LABELS[method], **style)
         ax.set_title(f"unknown = {CONFIG_LABELS[cfg]}", fontsize=15, fontweight='bold')
         ax.set_xlabel('G (true)', fontsize=13)
         ax.set_ylabel(ylabel, fontsize=13)
@@ -173,7 +183,7 @@ def plot_accuracy(summary, out_path):
     _plot_summary_metric(
         summary, 'accuracy', 'Accuracy',
         'Detection accuracy: X only vs. u_bar observed vs. u observed',
-        out_path, ylim=(-0.05, 1.05),
+        out_path, ylim=(-0.05, 1.05), yerr_column='accuracy_se',
     )
 
 
@@ -226,7 +236,10 @@ def plot_parameter_estimates(df, out_path, params=None, configs=None):
     jitter_for = {'x': -0.012, 'u_bar': 0.0, 'u': 0.012}
     legend_handles, legend_labels = [], []
     for r, cfg in enumerate(configs):
+        if cfg not in CONFIG_LABELS:
+            continue 
         unknown = cfg.split('|')
+        
         sub_cfg = df[df['unknown_params'] == cfg]
         for c, p in enumerate(params):
             ax = axes[r][c]
