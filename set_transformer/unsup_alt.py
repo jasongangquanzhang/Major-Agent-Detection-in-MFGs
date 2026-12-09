@@ -27,7 +27,7 @@ import time
 import numpy as np
 import torch
 
-from baseline import (BATCH, DEVICE, FLOOR, ID_LR, ID_SEED, ID_STEPS, LR, THETA_NOISE,
+from set_transformer.baseline import (BATCH, DEVICE, FLOOR, ID_LR, ID_SEED, ID_STEPS, LR, THETA_NOISE,
                       TIME_BATCH)
 from bench_data import load_config, load_split, load_train_major, to_pathdata
 from estimator import Estimator, PathData, gauss_lp, noisy_beliefs
