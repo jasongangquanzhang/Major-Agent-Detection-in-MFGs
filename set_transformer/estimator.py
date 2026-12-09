@@ -1,11 +1,20 @@
 """
-estimator.py -- the learner: PoolNet f plus how to train it and how to identify pi with it.
+estimator.py -- the method: estimate f and the beliefs pi from UNLABELED paths X.
 
-    data = PathData.from_numpy(X, pi, device)   # agent-major numpy X (P, n, L) -> model input
-    est  = Estimator.init_from_train(data, dt)  # new f, scale constants from the train paths
-    est.train(data, belief=...)                 # fit f on the GIVEN beliefs
-    pi   = est.identify(data.X)                 # f frozen: find pi per path by gradient steps
-    est.nll(data, pi)                           # NLL per agent per transition
+    est = Estimator.init_from_train(train.X, dt, pi_pool=True)
+    theta = est.fit_unsupervised(train.X, K, ...)   # THE METHOD: alternate pi_step and f_step
+    pi = est.identify(test.X)                       # new paths: f frozen, pi_step from uniform
+    est.nll(data, pi)                               # NLL per agent per transition
+
+    est.fit_supervised(train, n_steps, ...)         # DIAGNOSTIC (e1-e4): f_step only, with given
+                                                    # beliefs (e.g. the true one-hot), to test what
+                                                    # f can learn and identify
+
+Two basic steps, used by every procedure above:
+    f_step  : pi fixed, Adam steps on f.  Batch of (path r, time t); input X_t, belief(pi_r), t/S;
+              loss -log N(X_{t+1}; mu, sig^2).  (transition step)
+    pi_step : f frozen, Adam steps on theta, pi = softmax(theta); maximize J(pi) - lam*H(pi)/log n,
+              J = f's log-lik of the path on a random subset of time steps.  (identity step)
 
 No labels and no true model in here. Scoring is eval.py's job.
 """
@@ -13,6 +22,7 @@ No labels and no true model in here. Scoring is eval.py's job.
 import math
 import time
 from dataclasses import dataclass
+from functools import partial
 
 import numpy as np
 import torch
@@ -117,143 +127,152 @@ def noisy_beliefs(pi, gen, eps=(0.0, 0.5), **kw):
 # Estimator
 # ============================================================================
 class Estimator:
+    """Holds f (self.net) and the random generator used by every step (self.gen)."""
 
-    # ------------------------------------------------------------- 1. build / load
     def __init__(self, stats, d=32, hidden=64, n_seeds=2, device='cpu', seed=0, pi_pool=False):
         self.cfg = dict(stats=stats, d=d, hidden=hidden, n_seeds=n_seeds, seed=seed, pi_pool=pi_pool)
         self.device = torch.device(device)
-        torch.manual_seed(seed)
+        torch.manual_seed(seed)                                     # initial weights of f
         self.net = PoolNet(stats, d=d, n_seeds=n_seeds, hidden=hidden, pi_pool=pi_pool).to(self.device)
         self.gen = torch.Generator().manual_seed(seed)              # all sampling (CPU generator)
-        self.history = []
 
     @classmethod
-    def init_from_train(cls, train: PathData, dt, **kw):
-        """New model whose scale constants come from the training paths."""
-        return cls(compute_stats(train.X, dt), **kw)
+    def init_from_train(cls, X, dt, **kw):
+        """New f whose scale constants come from the training paths X (P, L, n). No labels."""
+        return cls(compute_stats(X, dt), **kw)
 
     def save(self, path):
-        torch.save({'cfg': self.cfg, 'state': self.net.state_dict(), 'history': self.history}, path)
+        torch.save({'cfg': self.cfg, 'state': self.net.state_dict()}, path)
 
     @classmethod
     def load(cls, path, device='cpu'):
-        ck = torch.load(path, map_location='cpu')
+        ck = torch.load(path, map_location='cpu', weights_only=False)
         est = cls(**ck['cfg'], device=device)
         est.net.load_state_dict(ck['state'])
-        est.history = ck['history']
         return est
 
-    # ------------------------------------------------------------------- 2. train
-    def train(self, train: PathData, val: PathData = None, n_steps=6000, batch_size=256, lr=1e-3,
-              belief=None, eval_every=500, verbose=True):
+    # ------------------------------------------------------------- basic steps
+    def f_step(self, X, pi, opt, n_steps, batch_size, belief=None):
         """
-        Maximum likelihood on one-step transitions with the GIVEN beliefs. Keeps the LAST weights.
-          each step: sample B pairs (r, t) from train; input (X[r,t], pi_in, t/S); target X[r,t+1]
-                     pi_in = train.pi[r]                   if belief is None
-                           = belief(train.pi[r], self.gen) otherwise (e.g. calibrated_beliefs)
-          every eval_every steps: record train NLL, and val NLL with val.pi if val is given.
-          val is for monitoring only: it never selects or restores weights.
-        train_nll is measured on the transformed inputs, so it is not directly comparable to val_nll.
+        pi fixed. n_steps Adam steps on f with the optimizer opt (kept by the caller).
+        X (P, L, n) time-major, pi (P, n). belief(pi_rows, gen) -> input beliefs (None: pi itself).
+        Returns the mean training NLL over the steps.
         """
-        opt = torch.optim.Adam(self.net.parameters(), lr=lr)
-        Nsim, Ndt, n = train.X.shape
-        S = Ndt - 1
-        run, n_run, t0 = 0.0, 0, time.time()
-        for step in range(1, n_steps + 1):
-            self.net.train()
-            r = torch.randint(Nsim, (batch_size,), generator=self.gen).to(self.device) # randomly sample realizations
-            t = torch.randint(S, (batch_size,), generator=self.gen).to(self.device) # randomly sample time steps
-            pi_in = train.pi[r] if belief is None else belief(train.pi[r], self.gen) ## TODO
-            mu, sig = self.net(train.X[r, t], pi_in, t.float() / S)
-            loss = -gauss_lp(train.X[r, t + 1], mu, sig).mean()
+        P, L, n = X.shape
+        S = L - 1
+        self.net.train()
+        tot = 0.0
+        for _ in range(n_steps):
+            r = torch.randint(P, (batch_size,), generator=self.gen).to(self.device)
+            t = torch.randint(S, (batch_size,), generator=self.gen).to(self.device)
+            pi_in = pi[r] if belief is None else belief(pi[r], self.gen)
+            mu, sig = self.net(X[r, t], pi_in, t.float() / S)
+            loss = -gauss_lp(X[r, t + 1], mu, sig).mean()
             opt.zero_grad()
             loss.backward()
             opt.step()
-            run += loss.item()
-            n_run += 1
+            tot += loss.item()
+        return tot / n_steps
 
-            if step % eval_every == 0 or step == n_steps:
-                rec = {'step': step, 'train_nll': run / n_run}
-                if val is not None:
-                    rec['val_nll'] = self.nll(val)
-                rec['sec'] = round(time.time() - t0, 1)
-                run, n_run = 0.0, 0
-                self.history.append(rec)
-                if verbose:
-                    vs = f"  val_nll {rec['val_nll']:.6f}" if 'val_nll' in rec else ""
-                    print(f"  step {step:6d}  train_nll {rec['train_nll']:.6f}{vs}  ({rec['sec']:.0f}s)", flush=True)
-        return self.history
-
-    # ------------------------------------------------------------------ helpers
-    @torch.no_grad()
-    def nll(self, data: PathData, pi=None, per_path=False):
+    def pi_step(self, X, theta, opt, n_steps, lam, ramp=False, time_batch=128, chunk=4):
         """
-        Average negative log-lik per transition per agent, over all paths and all time steps,
-        with beliefs `pi` (Nsim, n) (default: data.pi). per_path=True returns a (Nsim,) numpy array instead.
-        """
-        self.net.eval()
-        pi = data.pi if pi is None else pi
-        Nsim, Ndt, n = data.X.shape
-        S = Ndt - 1
-        tau = torch.arange(S, device=self.device, dtype=torch.float32) / S
-        out = np.zeros(Nsim)
-        for r in range(Nsim):
-            mu, sig = self.net(data.X[r, :S], pi[r:r + 1].expand(S, n), tau)
-            out[r] = -gauss_lp(data.X[r, 1:], mu, sig).mean().item()
-        return out if per_path else float(out.mean())
-
-    def identify(self, X, n_steps=150, lam=110.0, lr=0.05, theta_noise=0.01,
-                 time_batch=128, chunk=4, theta0=None, optimizer='adam'):
-        """
-        Model frozen. For every path find pi = softmax(theta) by gradient steps on theta:
-            maximize  J_r(pi_r) - lam_s * H(pi_r) / log n
+        f frozen. n_steps Adam steps on theta (P, n) with the optimizer opt (kept by the caller):
+            maximize  J_r(pi_r) - lam_s * H(pi_r) / log n,   pi_r = softmax(theta_r)
             J_r   = (S/Tp) * sum over Tp random time steps and all agents of log N(x_{t+1}; mu, sig^2)
-            lam_s = lam * min(1, s / (n_steps/2))        (entropy weight ramps up over the first half)
-        X: (Nsim, Ndt, n). Returns pi (Nsim, n) as numpy.
-        theta0    : (Nsim, n) starting logits added to the noise, or None (= near uniform start)
-        optimizer : 'adam'  Adam(lr)
-                    'ngd'   theta -= lr * grad / max_j |grad_j|   per path (L-inf normalized GD:
-                            the steepest agent moves lr, the others in proportion to their gradient)
-        The noise draw and the time subsamples use self.gen identically for every theta0 / optimizer.
+            lam_s = lam * min(1, s / (n_steps/2)) if ramp, else lam
+        chunk: paths per forward pass (memory only).
         TODO(open question): uniform time subsampling may be noisy if the signal sits near terminal time.
         """
-        assert optimizer in ('adam', 'ngd'), optimizer
-        Nsim, Ndt, n = X.shape
-        S = Ndt - 1
+        P, L, n = X.shape
+        S = L - 1
+        log_n = math.log(n)
         for p in self.net.parameters():
             p.requires_grad_(False)
         self.net.eval()
-        theta = (torch.randn(Nsim, n, generator=self.gen) * theta_noise).to(self.device)
-        if theta0 is not None:
-            theta = theta + torch.as_tensor(theta0, dtype=theta.dtype, device=self.device)
-        theta.requires_grad_(True)
-        opt = torch.optim.Adam([theta], lr=lr) if optimizer == 'adam' else None
-        log_n = math.log(n)
         try:
             for s in range(n_steps):
-                lam_s = lam * min(1.0, s / max(1, n_steps // 2))
-                Tp = S if time_batch is None else min(time_batch, S) # how many time steps to subsample for each path
-                tidx = torch.randperm(S, generator=self.gen)[:Tp].to(self.device) # randomly select Tp time steps for each path
+                lam_s = lam * min(1.0, s / max(1, n_steps // 2)) if ramp else lam
+                Tp = S if time_batch is None else min(time_batch, S)
+                tidx = torch.randperm(S, generator=self.gen)[:Tp].to(self.device)
                 tau = tidx.float() / S
-                theta.grad = None
-                for r0 in range(0, Nsim, chunk):                       # chunks only to save memory
-                    r1 = min(r0 + chunk, Nsim)
-                    c = r1 - r0   # chunk (aka batch) size, one iteration runs for c realizations
-                    pi = torch.softmax(theta[r0:r1], dim=1)          # (c, n)
-                    x, y = X[r0:r1][:, tidx], X[r0:r1][:, tidx + 1]  # (c, Tp, n)
+                opt.zero_grad()
+                for r0 in range(0, P, chunk):
+                    r1 = min(r0 + chunk, P)
+                    c = r1 - r0
+                    pi = torch.softmax(theta[r0:r1], dim=1)                  # (c, n)
+                    x, y = X[r0:r1][:, tidx], X[r0:r1][:, tidx + 1]          # (c, Tp, n)
                     mu, sig = self.net(x.reshape(c * Tp, n),
                                        pi[:, None, :].expand(c, Tp, n).reshape(c * Tp, n),
                                        tau.repeat(c))
                     J = gauss_lp(y.reshape(c * Tp, n), mu, sig).view(c, Tp * n).sum(1) * (S / Tp)
                     H = -(pi * torch.log(pi + 1e-12)).sum(1) / log_n
                     (-(J - lam_s * H).sum()).backward()
-                if opt is not None:
-                    opt.step()
-                else:
-                    with torch.no_grad():
-                        g = theta.grad
-                        theta -= lr * g / g.abs().amax(dim=1, keepdim=True).clamp_min(1e-30)
+                opt.step()
         finally:
             for p in self.net.parameters():
                 p.requires_grad_(True)
+
+    def init_theta(self, P, n, theta_noise=0.01):
+        """Near-uniform starting logits: theta_noise * N(0, I)."""
+        return (torch.randn(P, n, generator=self.gen) * theta_noise).to(self.device).requires_grad_(True)
+
+    # -------------------------------------------------------------- procedures
+    def fit_unsupervised(self, X, K, n_id, n_env, lam=0.0, batch_size=256, lr=1e-3, id_lr=0.05,
+                         theta_noise=0.01, time_batch=128, floor=(0.01, 1.0), callback=None):
+        """
+        THE METHOD. X (P, L, n) unlabeled training paths. One theta_r per path, near-uniform start.
+        K rounds of
+            pi_step : n_id steps on theta, lam fixed (no ramp)
+            f_step  : n_env steps on f, input beliefs = calibrated_beliefs around k ~ Categorical(pi_r)
+        Both Adam optimizers persist across rounds.
+        callback(k, pi, nll) after each round (logging only; pi (P, n) tensor).
+        Returns theta (P, n) tensor; pi_train = softmax(theta).
+        """
+        P, _, n = X.shape
+        theta = self.init_theta(P, n, theta_noise)
+        opt_theta = torch.optim.Adam([theta], lr=id_lr)
+        opt_f = torch.optim.Adam(self.net.parameters(), lr=lr)
+        belief = partial(noisy_beliefs, eps=0.0, floor=floor)          # = calibrated_beliefs(pi_r)
+        for k in range(1, K + 1):
+            self.pi_step(X, theta, opt_theta, n_id, lam, ramp=False, time_batch=time_batch)
+            pi = torch.softmax(theta.detach(), dim=1)
+            nll = self.f_step(X, pi, opt_f, n_env, batch_size, belief)
+            if callback is not None:
+                callback(k, pi, nll)
+        return theta.detach()
+
+    def identify(self, X, n_steps=150, lam=0.0, lr=0.05, theta_noise=0.01, time_batch=128):
+        """New paths X (P, L, n), f frozen: pi_step from near-uniform, lam ramped. Returns pi numpy."""
+        P, _, n = X.shape
+        theta = self.init_theta(P, n, theta_noise)
+        self.pi_step(X, theta, torch.optim.Adam([theta], lr=lr), n_steps, lam, ramp=True,
+                     time_batch=time_batch)
         return torch.softmax(theta.detach(), dim=1).cpu().numpy()
+
+    def fit_supervised(self, data: PathData, n_steps, batch_size=256, lr=1e-3, belief=None,
+                       log_every=2000):
+        """DIAGNOSTIC. f_step only, with the GIVEN beliefs data.pi (e.g. the true one-hot)."""
+        opt = torch.optim.Adam(self.net.parameters(), lr=lr)
+        t0 = time.time()
+        for done in range(0, n_steps, log_every):
+            nll = self.f_step(data.X, data.pi, opt, min(log_every, n_steps - done), batch_size, belief)
+            print(f"  step {min(done + log_every, n_steps):6d}  train_nll {nll:.6f}  "
+                  f"({time.time() - t0:.0f}s)", flush=True)
+
+    # ----------------------------------------------------------------- measure
+    @torch.no_grad()
+    def nll(self, data: PathData, pi=None, per_path=False):
+        """
+        Average negative log-lik per transition per agent, over all paths and all time steps,
+        with beliefs pi (P, n) (default: data.pi). per_path=True returns a (P,) numpy array.
+        """
+        self.net.eval()
+        pi = data.pi if pi is None else pi
+        P, L, n = data.X.shape
+        S = L - 1
+        tau = torch.arange(S, device=self.device, dtype=torch.float32) / S
+        out = np.zeros(P)
+        for r in range(P):
+            mu, sig = self.net(data.X[r, :S], pi[r:r + 1].expand(S, n), tau)
+            out[r] = -gauss_lp(data.X[r, 1:], mu, sig).mean().item()
+        return out if per_path else float(out.mean())

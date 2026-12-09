@@ -5,8 +5,9 @@ experiment.py -- settings and steps shared by every e*.py experiment.
     test, seeds = test_set()                            # test paths, uniform pi
     identify_and_score(est, test, seeds, 'gpi_lam0', 'results/main.csv', lam=0.0)
 
-Training: f on train, supervised through calibrated beliefs around the TRUE train major
-          (noisy_beliefs with eps: built around a wrong agent with prob. eps). Last weights kept.
+get_model = the DIAGNOSTIC supervised f (e1-e4): est.fit_supervised with calibrated beliefs around
+          the TRUE train major (noisy_beliefs with eps: around a wrong agent with prob. eps).
+          The method itself (no labels) is est.fit_unsupervised, run by e5_unsup.py.
 Identify: on test from near-uniform pi, f frozen. Scoring: eval.py (the only label reader).
 To retrain a model, delete its checkpoint in runs/.
 """
@@ -15,7 +16,6 @@ import os
 import time
 from functools import partial
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -57,10 +57,9 @@ def get_model(name, pi_pool, seed=SEED, eps=0.0, train=None):
         return Estimator.load(ckpt, device=DEVICE), ckpt
     if train is None:
         train = train_set()
-    est = Estimator.init_from_train(train, DT, device=DEVICE, seed=seed, pi_pool=pi_pool)
+    est = Estimator.init_from_train(train.X, DT, device=DEVICE, seed=seed, pi_pool=pi_pool)
     t0 = time.time()
-    est.train(train, n_steps=N_STEPS, batch_size=BATCH, lr=LR,
-              belief=partial(noisy_beliefs, eps=eps, floor=FLOOR), eval_every=2000)
+    est.fit_supervised(train, N_STEPS, BATCH, LR, belief=partial(noisy_beliefs, eps=eps, floor=FLOOR))
     print(f'trained {ckpt} in {time.time() - t0:.0f}s', flush=True)
     os.makedirs(RUNS, exist_ok=True)
     est.save(ckpt)
@@ -71,8 +70,7 @@ def identify_and_score(est, test, seeds, tag, out, lam, id_seed=ID_SEED, **extra
     """Identify pi on test from near-uniform, score it with eval.py, append one row to `out`."""
     est.gen.manual_seed(id_seed)
     t0 = time.time()
-    pi = est.identify(test.X, n_steps=ID_STEPS, lam=lam, lr=ID_LR, theta_noise=THETA_NOISE,
-                      time_batch=TIME_BATCH)
+    pi = est.identify(test.X, ID_STEPS, lam, ID_LR, THETA_NOISE, TIME_BATCH)
     res = evaluate(pi, est=est, seeds=seeds)
     append_results({'tag': tag, 'time': time.strftime('%Y-%m-%d %H:%M'), 'lam': lam,
                     'id_seed': id_seed, **extra, **res,

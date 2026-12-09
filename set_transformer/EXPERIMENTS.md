@@ -9,7 +9,7 @@ Run everything from this folder with `~/miniconda3/envs/ml/bin/python <file>`.
 | `mfg.py` | the true model: Riccati ODEs + SDE simulator |
 | `data.py` | `simulate` one path, `build` data/ once, `load(split)`, `load_train_major()` |
 | `model.py` | PoolNet f; `pi_pool=True` adds the g_pi channel |
-| `estimator.py` | train f on given beliefs, `identify` pi with f frozen, `nll` |
+| `estimator.py` | **the method**: `f_step` / `pi_step`, and the procedures built from them: `fit_unsupervised` (the paper's method), `identify` (new paths), `fit_supervised` (diagnostic) |
 | `eval.py` | the **only** reader of test labels: accuracy, NLL, entropy, `env_fit` |
 | `oracle.py` | true-likelihood enumeration: accuracy upper bound |
 | `experiment.py` | shared settings + `get_model`, `identify_and_score` |
@@ -24,6 +24,9 @@ train 100 paths (seeds 1000–1099), val 10 (2000–2009), test 50 (0–49). All
 Train labels may be used to train f (supervised runs only); test labels only through `eval.py`.
 
 ## Experiments (test split, identify from uniform pi, lam = 0 / 10)
+
+e1–e4 train f **supervised** (true train one-hot through calibrated beliefs): diagnostics of what
+f can learn and identify. e5 is the method itself (no labels).
 
 | # | script | question | result | output |
 |---|---|---|---|---|

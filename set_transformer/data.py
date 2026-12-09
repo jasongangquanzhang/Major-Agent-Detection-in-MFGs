@@ -36,7 +36,7 @@ SPLIT_SEEDS = {'train': list(range(1000, 1100)),
                'test': list(range(0, 50))}
 
 
-def simulate(mfg, n_minor, seed):
+def simulate(mfg: MFG, n_minor: int, seed: int):
     """
     One path. Returns X (n, L) with the agent rows shuffled, the major's row index, and the
     mean-field path xbar (L,). xbar is a label too: its increments reveal the major.

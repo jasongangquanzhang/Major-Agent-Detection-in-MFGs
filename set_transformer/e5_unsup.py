@@ -5,16 +5,10 @@ No labels enter any gradient or any model choice. Train labels are read ONLY for
     python e5_unsup.py [--K 60 --n_id 5 --n_env 100 --lam 0 --seed 0 --tag unsup_gpi]
     -> runs/<tag>_seed<s>.pt, _history.csv, _theta.npz;  results/main.csv rows <tag>_seed<s>_lam*
 
-Setup
-    f      : PoolNet(pi_pool=True), last layer zero (starts as a random walk); scales from train X
-    theta_r: one logit vector per TRAIN path, 0.01 N(0, I) (near uniform); pi_r = softmax(theta_r)
-Loop K times
-    identity step  : f frozen; n_id Adam steps on all theta_r (persistent Adam, lr ID_LR)
-                     maximize  J_r(pi_r) - lam * H(pi_r) / log n,  J on TIME_BATCH random steps
-    transition step: theta frozen; n_env Adam steps on f (persistent Adam, lr LR), batch BATCH (r, t),
-                     belief = calibrated_beliefs around k ~ Categorical(pi_r)
-                     (the supervised e2 uses the true one-hot here instead)
-After the loop (last weights): env fit on test, identify on test from uniform.
+The method is Estimator.fit_unsupervised (estimator.py): f = PoolNet(pi_pool=True), one theta_r
+per train path from near-uniform, K rounds of pi_step (n_id) then f_step (n_env).
+This script only sets it up, logs (train labels -> *_LOG columns, via the callback), saves,
+and scores on test: env fit, identify from uniform.
 Result (2026-12-07, seed 0): train acc_LOG 0.01 -> 1.00 by iter 35; test acc 0.98 / 0.98,
 gain 0.386e-3 (supervised 0.432).
 """
@@ -26,62 +20,12 @@ import os
 import time
 
 import numpy as np
-import torch
 
 from data import DT, load, load_train_major
-from estimator import Estimator, PathData, gauss_lp, noisy_beliefs
+from estimator import Estimator, PathData
 from eval import env_fit
 from experiment import (BATCH, DEVICE, FLOOR, ID_LR, LAMS, LR, RUNS, THETA_NOISE, TIME_BATCH,
                         identify_and_score, test_set)
-
-
-def identity_step(est, X, theta, opt, n_steps, lam, time_batch=TIME_BATCH, chunk=4):
-    """f frozen; n_steps updates of theta (P, n) with the persistent optimizer opt."""
-    P, L, n = X.shape
-    S = L - 1
-    for p in est.net.parameters():
-        p.requires_grad_(False)
-    est.net.eval()
-    log_n = math.log(n)
-    try:
-        for _ in range(n_steps):
-            Tp = S if time_batch is None else min(time_batch, S)
-            tidx = torch.randperm(S, generator=est.gen)[:Tp].to(est.device)
-            tau = tidx.float() / S
-            opt.zero_grad()
-            for r0 in range(0, P, chunk):
-                r1 = min(r0 + chunk, P)
-                c = r1 - r0
-                pi = torch.softmax(theta[r0:r1], dim=1)
-                x, y = X[r0:r1][:, tidx], X[r0:r1][:, tidx + 1]
-                mu, sig = est.net(x.reshape(c * Tp, n),
-                                  pi[:, None, :].expand(c, Tp, n).reshape(c * Tp, n), tau.repeat(c))
-                J = gauss_lp(y.reshape(c * Tp, n), mu, sig).view(c, Tp * n).sum(1) * (S / Tp)
-                H = -(pi * torch.log(pi + 1e-12)).sum(1) / log_n
-                (-(J - lam * H).sum()).backward()
-            opt.step()
-    finally:
-        for p in est.net.parameters():
-            p.requires_grad_(True)
-
-
-def transition_step(est, X, pi, opt, n_steps, belief):
-    """theta frozen; n_steps updates of f with the persistent optimizer opt. Returns mean NLL."""
-    P, L, n = X.shape
-    S = L - 1
-    est.net.train()
-    tot = 0.0
-    for _ in range(n_steps):
-        r = torch.randint(P, (BATCH,), generator=est.gen).to(est.device)
-        t = torch.randint(S, (BATCH,), generator=est.gen).to(est.device)
-        pi_in = belief(pi[r], est.gen)
-        mu, sig = est.net(X[r, t], pi_in, t.float() / S)
-        loss = -gauss_lp(X[r, t + 1], mu, sig).mean()
-        opt.zero_grad()
-        loss.backward()
-        opt.step()
-        tot += loss.item()
-    return tot / n_steps
 
 
 def main():
@@ -97,23 +41,14 @@ def main():
     os.makedirs(RUNS, exist_ok=True)
 
     Xtr, seeds_tr = load('train')
-    train = PathData.from_numpy(Xtr, device=DEVICE)                      # uniform pi, never used
-    est = Estimator.init_from_train(train, DT, device=DEVICE, seed=a.seed, pi_pool=True)
-    X = train.X                                                          # (P, L, n) time-major
+    X = PathData.from_numpy(Xtr, device=DEVICE).X                        # (P, L, n) time-major
     P, _, n = X.shape
+    est = Estimator.init_from_train(X, DT, device=DEVICE, seed=a.seed, pi_pool=True)
 
-    theta = (torch.randn(P, n, generator=est.gen) * THETA_NOISE).to(DEVICE).requires_grad_(True)
-    opt_theta = torch.optim.Adam([theta], lr=ID_LR)
-    opt_phi = torch.optim.Adam(est.net.parameters(), lr=LR)
-    belief = lambda p, g: noisy_beliefs(p, g, eps=0.0, floor=FLOOR)
-
-    major_LOG = load_train_major()                                     # logging only
+    major_LOG = load_train_major()                                       # logging only
     hist, t0 = [], time.time()
-    for k in range(1, a.K + 1):
-        identity_step(est, X, theta, opt_theta, a.n_id, a.lam)
-        pi = torch.softmax(theta.detach(), dim=1)
-        nll = transition_step(est, X, pi, opt_phi, a.n_env, belief)
 
+    def log(k, pi, nll):                                                 # labels only here, never in a gradient
         p = pi.cpu().numpy()
         p_true = p[np.arange(P), major_LOG]
         H = -(p * np.log(np.clip(p, 1e-300, None))).sum(1) / math.log(n)
@@ -129,12 +64,16 @@ def main():
                   f"H {rec['entropy_norm_mean']:.3f}  | LOG acc {rec['acc_LOG']:.2f}  "
                   f"pi_true x n {rec['pi_true_over_uniform_LOG']:.2f}  ({rec['sec']:.0f}s)", flush=True)
 
+    theta = est.fit_unsupervised(X, a.K, a.n_id, a.n_env, lam=a.lam, batch_size=BATCH, lr=LR,
+                                 id_lr=ID_LR, theta_noise=THETA_NOISE, time_batch=TIME_BATCH,
+                                 floor=FLOOR, callback=log)
+
     with open(f'{run}_history.csv', 'w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=list(hist[0].keys()))
         w.writeheader()
         w.writerows(hist)
     est.save(f'{run}.pt')
-    np.savez(f'{run}_theta.npz', theta=theta.detach().cpu().numpy(), seeds=seeds_tr)
+    np.savez(f'{run}_theta.npz', theta=theta.cpu().numpy(), seeds=seeds_tr)
 
     fit = env_fit(est)
     print(f"env fit on test: gain {fit['gain_1e3']:.3f}e-3", flush=True)
