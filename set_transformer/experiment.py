@@ -12,6 +12,7 @@ Identify: on test from near-uniform pi, f frozen. Scoring: eval.py (the only lab
 To retrain a model, delete its checkpoint in runs/.
 """
 
+import math
 import os
 import time
 from functools import partial
@@ -79,3 +80,41 @@ def identify_and_score(est, test, seeds, tag, out, lam, id_seed=ID_SEED, **extra
           f"mean {res['mean_rank_true']:.1f}  test_nll {res['test_nll']:.6f}  "
           f"H {res['entropy_norm']:.3f}", flush=True)
     return res
+
+
+@torch.no_grad()
+def pma_stats(net, X, pi, major_LOG=None, n_paths=20, n_times=16):
+    """
+    What the PMA seeds attend to (diagnostic; no gradient, no random numbers, so it does not
+    change training). Fixed subset: the first n_paths paths, n_times evenly spaced time steps.
+    pi (P, n) is the belief fed to f (the model's own pi; argmax = the believed major).
+    Per seed s:
+      att_H{s}      normalized attention entropy, 1 = uniform over agents (a mean-field reader)
+      att_top{s}    attention mass on argmax pi (the believed major)
+      att_true{s}_LOG  attention mass on the true major (only if major_LOG is given; logging only)
+      seed_norm{s}  |seed_s|;  seed_cos  cosine between the two seed vectors (raw parameters)
+    """
+    P, L, n = X.shape
+    r = torch.arange(min(n_paths, P), device=X.device)
+    t = torch.linspace(0, L - 2, n_times, device=X.device).round().long()
+    R, T = r.repeat_interleave(len(t)), t.repeat(len(r))
+    was_training = net.training
+    net.eval()
+    net(X[R, T], pi[R], T.float() / (L - 1))
+    net.train(was_training)
+    att = net.last_att                                                 # (B, S, n)
+    H = -(att * torch.log(att.clamp_min(1e-30))).sum(-1) / math.log(n)  # (B, S)
+    top = pi[R].argmax(1)
+    out = {}
+    for s in range(att.shape[1]):
+        out[f'att_H{s}'] = float(H[:, s].mean())
+        out[f'att_top{s}'] = float(att[torch.arange(len(R)), s, top].mean())
+        if major_LOG is not None:
+            m = torch.as_tensor(major_LOG, device=X.device)[R]
+            out[f'att_true{s}_LOG'] = float(att[torch.arange(len(R)), s, m].mean())
+    seeds = net.seeds.detach()
+    for s in range(seeds.shape[0]):
+        out[f'seed_norm{s}'] = float(seeds[s].norm())
+    if seeds.shape[0] == 2:
+        out['seed_cos'] = float(F.cosine_similarity(seeds[0], seeds[1], dim=0))
+    return out

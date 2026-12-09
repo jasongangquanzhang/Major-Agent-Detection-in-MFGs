@@ -3,7 +3,7 @@ e5_unsup.py -- unsupervised alternating training of f (PoolNet + g_pi) and the t
 No labels enter any gradient or any model choice. Train labels are read ONLY for the *_LOG columns.
 
     python e5_unsup.py [--K 60 --n_id 5 --n_env 100 --lam 0 --seed 0 --tag unsup_gpi]
-    -> runs/<tag>_seed<s>.pt, _history.csv, _theta.npz;  results/main.csv rows <tag>_seed<s>_lam*
+    -> runs/<tag>_seed<s>.pt, _history.csv (incl. PMA attention stats), _theta.npz, _pma_seeds.npy;  results/main.csv rows <tag>_seed<s>_lam*
 
 The method is Estimator.fit_unsupervised (estimator.py): f = PoolNet(pi_pool=True), one theta_r
 per train path from near-uniform, K rounds of pi_step (n_id) then f_step (n_env).
@@ -25,7 +25,7 @@ from data import DT, load, load_train_major
 from estimator import Estimator, PathData
 from eval import env_fit
 from experiment import (BATCH, DEVICE, FLOOR, ID_LR, LAMS, LR, RUNS, THETA_NOISE, TIME_BATCH,
-                        identify_and_score, test_set)
+                        identify_and_score, pma_stats, test_set)
 
 
 def main():
@@ -46,7 +46,7 @@ def main():
     est = Estimator.init_from_train(X, DT, device=DEVICE, seed=a.seed, pi_pool=True)
 
     major_LOG = load_train_major()                                       # logging only
-    hist, t0 = [], time.time()
+    hist, seeds_hist, t0 = [], [], time.time()
 
     def log(k, pi, nll):                                                 # labels only here, never in a gradient
         p = pi.cpu().numpy()
@@ -57,12 +57,15 @@ def main():
                'acc_LOG': float((p.argmax(1) == major_LOG).mean()),
                'pi_true_mean_LOG': float(p_true.mean()),
                'pi_true_over_uniform_LOG': float(p_true.mean() * n),
+               **pma_stats(est.net, X, pi, major_LOG),                  # what the 2 PMA seeds attend to
                'sec': round(time.time() - t0, 1)}
         hist.append(rec)
+        seeds_hist.append(est.net.seeds.detach().cpu().numpy())          # raw seed vectors (S, d)
         if k % 5 == 0 or k == 1:
             print(f"iter {k:3d}  train_nll {nll:.6f}  max_pi {rec['max_pi_mean']:.4f}  "
                   f"H {rec['entropy_norm_mean']:.3f}  | LOG acc {rec['acc_LOG']:.2f}  "
-                  f"pi_true x n {rec['pi_true_over_uniform_LOG']:.2f}  ({rec['sec']:.0f}s)", flush=True)
+                  f"pi_true x n {rec['pi_true_over_uniform_LOG']:.2f}  | att H {rec['att_H0']:.3f}/{rec['att_H1']:.3f} "
+                  f"top {rec['att_top0']:.3f}/{rec['att_top1']:.3f}  ({rec['sec']:.0f}s)", flush=True)
 
     theta = est.fit_unsupervised(X, a.K, a.n_id, a.n_env, lam=a.lam, batch_size=BATCH, lr=LR,
                                  id_lr=ID_LR, theta_noise=THETA_NOISE, time_batch=TIME_BATCH,
@@ -73,6 +76,7 @@ def main():
         w.writeheader()
         w.writerows(hist)
     est.save(f'{run}.pt')
+    np.save(f'{run}_pma_seeds.npy', np.stack(seeds_hist))               # (K, S, d)
     np.savez(f'{run}_theta.npz', theta=theta.cpu().numpy(), seeds=seeds_tr)
 
     fit = env_fit(est)

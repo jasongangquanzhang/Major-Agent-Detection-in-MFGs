@@ -1,0 +1,16 @@
+iter   1  train_nll -1.699185  max_pi 0.0040  H 1.000  | LOG acc 0.00  pi_true x n 1.00  (10s)
+iter   5  train_nll -1.699808  max_pi 0.0090  H 0.962  | LOG acc 0.41  pi_true x n 2.28  (44s)
+iter  10  train_nll -1.700155  max_pi 0.0332  H 0.819  | LOG acc 0.83  pi_true x n 8.42  (88s)
+iter  15  train_nll -1.699705  max_pi 0.1441  H 0.635  | LOG acc 0.81  pi_true x n 35.97  (133s)
+iter  20  train_nll -1.700097  max_pi 0.4910  H 0.378  | LOG acc 0.86  pi_true x n 122.17  (180s)
+iter  25  train_nll -1.700266  max_pi 0.7092  H 0.228  | LOG acc 0.97  pi_true x n 180.30  (229s)
+iter  30  train_nll -1.700033  max_pi 0.7545  H 0.188  | LOG acc 1.00  pi_true x n 193.91  (280s)
+iter  35  train_nll -1.699932  max_pi 0.7502  H 0.181  | LOG acc 0.97  pi_true x n 191.07  (330s)
+iter  40  train_nll -1.699730  max_pi 0.7633  H 0.168  | LOG acc 0.97  pi_true x n 195.98  (381s)
+iter  45  train_nll -1.700218  max_pi 0.7892  H 0.155  | LOG acc 1.00  pi_true x n 202.83  (434s)
+iter  50  train_nll -1.700160  max_pi 0.8041  H 0.142  | LOG acc 1.00  pi_true x n 206.64  (486s)
+iter  55  train_nll -1.700688  max_pi 0.8192  H 0.133  | LOG acc 1.00  pi_true x n 210.52  (539s)
+iter  60  train_nll -1.700509  max_pi 0.8154  H 0.132  | LOG acc 1.00  pi_true x n 209.56  (592s)
+env fit on test: gain 0.409e-3
+unsup_gpi_seed1_lam0       acc 1.00  rank med 1 mean 1.0  test_nll -1.700066  H 0.149
+unsup_gpi_seed1_lam10      acc 1.00  rank med 1 mean 1.0  test_nll -1.700067  H 0.091
