@@ -33,7 +33,8 @@ import time
 
 import numpy as np
 
-from bench_data import DATA, check_file, load_split, to_pathdata
+from data import DATA, load
+from estimator import PathData
 
 SPLIT = 'test'                     # the only split eval.py scores
 TIE_TOL = 1e-12
@@ -41,7 +42,6 @@ TIE_TOL = 1e-12
 
 def _load_major(split=SPLIT, seeds=None):
     """True major per path of `split`, in file order. Private to eval.py."""
-    check_file('labels/labels.npz')
     z = np.load(os.path.join(DATA, 'labels', 'labels.npz'))
     if seeds is not None and not np.array_equal(z[f'{split}_seeds'], seeds):
         raise RuntimeError("label file and data file disagree on the path order")
@@ -67,7 +67,7 @@ def evaluate(pi, est=None, nll=None, seeds=None):
     nll   : test NLL computed elsewhere (used only if est is None), or None
     seeds : (P_test,) seeds that pi was computed on; checked against data/test.npz if given
     """
-    X, split_seeds = load_split(SPLIT)
+    X, split_seeds = load(SPLIT)
     if seeds is not None and not np.array_equal(np.asarray(seeds), split_seeds):
         raise RuntimeError("pi was computed on different paths / order than data/test.npz")
     P, n, _ = X.shape
@@ -83,7 +83,7 @@ def evaluate(pi, est=None, nll=None, seeds=None):
     H = -(pi * np.log(np.clip(pi, 1e-300, None))).sum(1)
 
     if est is not None:
-        test_nll = est.nll(to_pathdata(X, pi, device=est.device))
+        test_nll = est.nll(PathData.from_numpy(X, pi, device=est.device))
     else:
         test_nll = float(nll) if nll is not None else float('nan')
 
@@ -99,13 +99,13 @@ def env_fit(est, spike=0.999):
       nll_uniform : test NLL with uniform pi
       gain_1e3    : 1e3 * (nll_uniform - nll_spike)   (> 0: f uses pi; ~0.45 = all the info, at G=0.5)
     """
-    X, seeds = load_split(SPLIT)
+    X, seeds = load(SPLIT)
     P, n, _ = X.shape
     major = _load_major(SPLIT, seeds)
     pi_s = np.full((P, n), (1.0 - spike) / (n - 1))
     pi_s[np.arange(P), major] = spike
-    nll_s = est.nll(to_pathdata(X, pi_s, device=est.device))
-    nll_u = est.nll(to_pathdata(X, np.full((P, n), 1.0 / n), device=est.device))
+    nll_s = est.nll(PathData.from_numpy(X, pi_s, device=est.device))
+    nll_u = est.nll(PathData.from_numpy(X, device=est.device))
     return {'nll_spike': nll_s, 'nll_uniform': nll_u, 'gain_1e3': 1e3 * (nll_u - nll_s)}
 
 
@@ -125,7 +125,7 @@ def append_results(row, path):
 
 
 def _sanity():
-    X, seeds = load_split(SPLIT)
+    X, seeds = load(SPLIT)
     P, n, _ = X.shape
     major = _load_major(SPLIT, seeds)
     onehot = np.zeros((P, n)); onehot[np.arange(P), major] = 1.0

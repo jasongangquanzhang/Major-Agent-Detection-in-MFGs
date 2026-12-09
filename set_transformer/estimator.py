@@ -1,13 +1,13 @@
 """
-estimator.py -- a small wrapper around PoolNet with three jobs.
+estimator.py -- the learner: PoolNet f plus how to train it and how to identify pi with it.
 
-    est = Estimator.from_train(train, dt)       # 1. build (scale constants from train.X)
-    est = Estimator.load(path)                   #    ... or load saved weights
-    est.train(train, val=None, belief=...)       # 2. fit f on the GIVEN beliefs pi (val: monitoring only)
-    res = est.test(test)                         # 3. measure: environment fit + finding the major
+    data = PathData.from_numpy(X, pi, device)   # agent-major numpy X (P, n, L) -> model input
+    est  = Estimator.init_from_train(data, dt)  # new f, scale constants from the train paths
+    est.train(data, belief=...)                 # fit f on the GIVEN beliefs
+    pi   = est.identify(data.X)                 # f frozen: find pi per path by gradient steps
+    est.nll(data, pi)                           # NLL per agent per transition
 
-Data and beliefs always come from outside (PathData). The estimator only holds the network.
-Nothing here uses the true model / oracle. True majors are used only inside test() for scoring.
+No labels and no true model in here. Scoring is eval.py's job.
 """
 
 import math
@@ -16,10 +16,8 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from model import PoolNet, HALF_LOG_2PI
-from utility import PathSet
 
 
 def gauss_lp(y, mu, sig):
@@ -35,29 +33,19 @@ class PathData:
     """
     X     : (Nsim, Ndt, n) float32, time-major: X[r, t] = states of all n agents of path r at time t
     pi    : (Nsim, n)    one belief per path, chosen by the caller (true one-hot, uniform, softmax(theta), ...)
-    major : (Nsim,)      true major index, or None. Used ONLY by test() for scoring.
     """
     X: torch.Tensor
     pi: torch.Tensor
-    major: torch.Tensor = None
 
     @classmethod
-    def from_pathset(cls, ps: PathSet, pi='onehot', device='cpu'):
-        """pi: 'onehot' (on the true major), 'uniform', or an array of shape (Nsim, n)."""
-        X = torch.as_tensor(np.ascontiguousarray(ps.X.transpose(0, 2, 1)),
-                            dtype=torch.float32, device=device)
-        Nsim, Ndt, n = X.shape
-        major = torch.as_tensor(ps.major, dtype=torch.long, device=device)
-        if isinstance(pi, str): 
-            if pi == 'onehot':
-                pi = F.one_hot(major, n).float()
-            elif pi == 'uniform':
-                pi = torch.full((Nsim, n), 1.0 / n, device=device)
-            else:
-                raise ValueError(f"unknown pi '{pi}'")
-        pi = torch.as_tensor(pi, dtype=torch.float32, device=device) # Only for test
-        assert pi.shape == (Nsim, n)
-        return cls(X, pi, major)
+    def from_numpy(cls, X, pi=None, device='cpu'):
+        """X (P, n, L) agent-major numpy -> time-major float32. pi (P, n), default uniform."""
+        X = np.asarray(X)
+        P, n, _ = X.shape
+        pi = np.full((P, n), 1.0 / n) if pi is None else np.asarray(pi)
+        return cls(torch.as_tensor(np.ascontiguousarray(X.transpose(0, 2, 1)), dtype=torch.float32,
+                                   device=device),
+                   torch.as_tensor(pi, dtype=torch.float32, device=device))
 
 
 def compute_stats(X, dt, n_paths=10):
@@ -212,39 +200,6 @@ class Estimator:
                     vs = f"  val_nll {rec['val_nll']:.6f}" if 'val_nll' in rec else ""
                     print(f"  step {step:6d}  train_nll {rec['train_nll']:.6f}{vs}  ({rec['sec']:.0f}s)", flush=True)
         return self.history
-
-    # -------------------------------------------------------------------- 3. test
-    def test(self, test: PathData, spike=0.999, id_steps=150, lam=110.0, id_lr=0.05, verbose=True):
-        """
-        Model fixed. Two measurements on the test paths:
-          environment : NLL per transition per agent with the near-one-hot truth
-                        (pi_major = spike, others (1-spike)/(n-1); never exactly 1, as in training),
-                        and with uniform pi
-          finding     : identify() from uniform pi (no labels), then scored against test.major
-        test.pi is not used.
-        """
-        assert test.major is not None, "test() needs test.major for scoring"
-        Nsim, Ndt, n = test.X.shape
-        pi_spike = torch.full((Nsim, n), (1.0 - spike) / (n - 1), device=self.device)
-        pi_spike[torch.arange(Nsim, device=self.device), test.major.to(self.device)] = spike
-        nll_spike = self.nll(test, pi=pi_spike)
-        nll_unif = self.nll(test, pi=torch.full((Nsim, n), 1.0 / n, device=self.device))
-        
-        pi_hat = self.identify(test.X, n_steps=id_steps, lam=lam, lr=id_lr)
-        major = test.major.cpu().numpy()
-        p_true = pi_hat[np.arange(Nsim), major]
-        rank = np.array([1 + (pi_hat[r] > p_true[r]).sum() for r in range(Nsim)])
-        res = {'nll_spike_pi': nll_spike,
-               'nll_uniform_pi': nll_unif,
-               'gain_spike_vs_uniform_1e3': 1e3 * (nll_unif - nll_spike),
-               'accuracy': float((pi_hat.argmax(1) == major).mean()),
-               'mean_pi_true': float(p_true.mean()),
-               'median_pi_true': float(np.median(p_true)),
-               'mean_rank_true': float(rank.mean()),
-               'pi_hat': pi_hat}
-        if verbose:
-            print("  test: " + "  ".join(f"{k} {v:.4f}" for k, v in res.items() if k != 'pi_hat'), flush=True)
-        return res
 
     # ------------------------------------------------------------------ helpers
     @torch.no_grad()

@@ -1,8 +1,9 @@
 """
-unsup_alt.py -- unsupervised alternating training of f (PoolNet + g_pi) and the train beliefs.
+e5_unsup.py -- unsupervised alternating training of f (PoolNet + g_pi) and the train beliefs.
 No labels enter any gradient or any model choice. Train labels are read ONLY for the *_LOG columns.
 
-    python unsup_alt.py [--K 60 --n_id 5 --n_env 100 --lam 0 --seed 0 --tag unsup_gpi]
+    python e5_unsup.py [--K 60 --n_id 5 --n_env 100 --lam 0 --seed 0 --tag unsup_gpi]
+    -> runs/<tag>_seed<s>.pt, _history.csv, _theta.npz;  results/main.csv rows <tag>_seed<s>_lam*
 
 Setup
     f      : PoolNet(pi_pool=True), last layer zero (starts as a random walk); scales from train X
@@ -11,11 +12,11 @@ Loop K times
     identity step  : f frozen; n_id Adam steps on all theta_r (persistent Adam, lr ID_LR)
                      maximize  J_r(pi_r) - lam * H(pi_r) / log n,  J on TIME_BATCH random steps
     transition step: theta frozen; n_env Adam steps on f (persistent Adam, lr LR), batch BATCH (r, t),
-                     belief = noisy_beliefs(pi_r, eps=0, floor=FLOOR) = calibrated_beliefs around
-                     k ~ Categorical(pi_r)   (the supervised run uses the true one-hot here instead)
-After the loop (last weights, as in the supervised run)
-    env fit on test (eval.env_fit), identify on test from uniform, lambda in {0, 10} -> results.csv
-    history (per iteration) -> runs/<tag>_seed<s>_history.csv
+                     belief = calibrated_beliefs around k ~ Categorical(pi_r)
+                     (the supervised e2 uses the true one-hot here instead)
+After the loop (last weights): env fit on test, identify on test from uniform.
+Result (2026-12-07, seed 0): train acc_LOG 0.01 -> 1.00 by iter 35; test acc 0.98 / 0.98,
+gain 0.386e-3 (supervised 0.432).
 """
 
 import argparse
@@ -27,13 +28,11 @@ import time
 import numpy as np
 import torch
 
-from set_transformer.baseline import (BATCH, DEVICE, FLOOR, ID_LR, ID_SEED, ID_STEPS, LR, THETA_NOISE,
-                      TIME_BATCH)
-from bench_data import load_config, load_split, load_train_major, to_pathdata
+from data import DT, load, load_train_major
 from estimator import Estimator, PathData, gauss_lp, noisy_beliefs
-from eval import append_results, env_fit, evaluate
-
-TEST_LAMS = [0.0, 10.0]
+from eval import env_fit
+from experiment import (BATCH, DEVICE, FLOOR, ID_LR, LAMS, LR, RUNS, THETA_NOISE, TIME_BATCH,
+                        identify_and_score, test_set)
 
 
 def identity_step(est, X, theta, opt, n_steps, lam, time_batch=TIME_BATCH, chunk=4):
@@ -94,24 +93,21 @@ def main():
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--tag', default='unsup_gpi')
     a = ap.parse_args()
-    cfg = load_config()
-    run = f'runs/{a.tag}_seed{a.seed}'
-    os.makedirs('runs', exist_ok=True)
-    os.makedirs('preds', exist_ok=True)
+    run = f'{RUNS}/{a.tag}_seed{a.seed}'
+    os.makedirs(RUNS, exist_ok=True)
 
-    Xtr, seeds_tr = load_split('train')
-    P, n, _ = Xtr.shape
-    dummy = np.full((P, n), 1.0 / n)                                   # placeholder, never used to train
-    train = to_pathdata(Xtr, dummy, device=DEVICE)
-    est = Estimator.init_from_train(train, cfg['dt'], device=DEVICE, seed=a.seed, pi_pool=True)
-    X = train.X                                                        # (P, L, n) time-major
+    Xtr, seeds_tr = load('train')
+    train = PathData.from_numpy(Xtr, device=DEVICE)                      # uniform pi, never used
+    est = Estimator.init_from_train(train, DT, device=DEVICE, seed=a.seed, pi_pool=True)
+    X = train.X                                                          # (P, L, n) time-major
+    P, _, n = X.shape
 
     theta = (torch.randn(P, n, generator=est.gen) * THETA_NOISE).to(DEVICE).requires_grad_(True)
     opt_theta = torch.optim.Adam([theta], lr=ID_LR)
     opt_phi = torch.optim.Adam(est.net.parameters(), lr=LR)
     belief = lambda p, g: noisy_beliefs(p, g, eps=0.0, floor=FLOOR)
 
-    major_LOG = load_train_major(seeds_tr)                             # logging only
+    major_LOG = load_train_major()                                     # logging only
     hist, t0 = [], time.time()
     for k in range(1, a.K + 1):
         identity_step(est, X, theta, opt_theta, a.n_id, a.lam)
@@ -141,24 +137,13 @@ def main():
     np.savez(f'{run}_theta.npz', theta=theta.detach().cpu().numpy(), seeds=seeds_tr)
 
     fit = env_fit(est)
-    print(f"env fit on test: nll_spike {fit['nll_spike']:.6f}  nll_uniform {fit['nll_uniform']:.6f}  "
-          f"gain {fit['gain_1e3']:.3f}e-3", flush=True)
-    Xs, seeds = load_split('test')
-    data = to_pathdata(Xs, np.full((Xs.shape[0], n), 1.0 / n), device=DEVICE)
-    for lam in TEST_LAMS:
-        est.gen.manual_seed(ID_SEED)
-        pi = est.identify(data.X, n_steps=ID_STEPS, lam=lam, lr=ID_LR, theta_noise=THETA_NOISE,
-                          time_batch=TIME_BATCH)
-        tag = f'{a.tag}_seed{a.seed}_lam{lam:g}'
-        pf = f'preds/{tag}.npz'
-        np.savez(pf, pi=pi, seeds=seeds)
-        res = evaluate(pi, est=est, seeds=seeds)
-        append_results({'tag': tag, 'time': time.strftime('%Y-%m-%d %H:%M'), **res, 'pi_file': pf,
-                        'ckpt': f'{run}.pt', 'init': 'uniform', 'lam': lam, **fit,
-                        'train': f'unsupervised K={a.K} n_id={a.n_id} n_env={a.n_env} lam_id={a.lam}',
-                        'train_acc_LOG': hist[-1]['acc_LOG']}, 'results.csv')
-        print(f"test {tag}: acc {res['accuracy']:.2f}  rank med {res['median_rank_true']:.0f} "
-              f"mean {res['mean_rank_true']:.1f}  test_nll {res['test_nll']:.6f}", flush=True)
+    print(f"env fit on test: gain {fit['gain_1e3']:.3f}e-3", flush=True)
+    test, seeds = test_set()
+    for lam in LAMS:
+        identify_and_score(est, test, seeds, f'{a.tag}_seed{a.seed}_lam{lam:g}', 'results/main.csv',
+                           lam, ckpt=f'{run}.pt', **fit,
+                           train=f'unsupervised K={a.K} n_id={a.n_id} n_env={a.n_env} lam_id={a.lam}',
+                           train_acc_LOG=hist[-1]['acc_LOG'])
 
 
 if __name__ == '__main__':
