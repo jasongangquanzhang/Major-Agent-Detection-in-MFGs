@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from model import PoolNet, HALF_LOG_2PI
+from model import HALF_LOG_2PI, PoolNet, compute_stats
 
 
 def gauss_lp(y, mu, sig):
@@ -46,23 +46,6 @@ class PathData:
         return cls(torch.as_tensor(np.ascontiguousarray(X.transpose(0, 2, 1)), dtype=torch.float32,
                                    device=device),
                    torch.as_tensor(pi, dtype=torch.float32, device=device))
-
-
-def compute_stats(X, dt, n_paths=10):
-    """
-    Scale constants for PoolNet, from the first n_paths of X (Nsim, Ndt, n) only. No labels.
-      x_mean, x_std : standardize the input states
-      b_scale       : std of a fitted linear drift  inc/dt ~ a + b*x + c*xbar  (unit of the drift output)
-      s_scale       : std of one-step increments                              (sigma at init)
-    """
-    X = np.asarray(X[:n_paths].cpu() if torch.is_tensor(X) else X[:n_paths], dtype=np.float64)
-    inc = np.diff(X, axis=1)                                          # (Nsim', S, n)
-    xt = X[:, :-1]
-    xbar = np.broadcast_to(xt.mean(axis=2, keepdims=True), xt.shape)
-    A = np.stack([np.ones(xt.size), xt.ravel(), xbar.ravel()], axis=1)
-    coef, *_ = np.linalg.lstsq(A, (inc / dt).ravel(), rcond=None)
-    return {'dt': float(dt), 'x_mean': float(X.mean()), 'x_std': max(float(X.std()), 1e-6),
-            'b_scale': max(float((A @ coef).std()), 1e-3), 's_scale': float(inc.std())}
 
 
 # ============================================================================

@@ -1,4 +1,6 @@
 import math
+
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -27,6 +29,26 @@ def _mlp(d_in, hidden, d_out):
 
 
 # ============================================================================
+# 0. Scale constants (from the train paths, no labels)
+# ============================================================================
+def compute_stats(X, dt, n_paths=10):
+    """
+    Scale constants for PoolNet, from the first n_paths of X (Nsim, Ndt, n) only. No labels.
+      x_mean, x_std : standardize the input states
+      b_scale       : std of a fitted linear drift  inc/dt ~ a + b*x + c*xbar  (unit of the drift output)
+      s_scale       : std of one-step increments                              (sigma at init)
+    """
+    X = np.asarray(X[:n_paths].cpu() if torch.is_tensor(X) else X[:n_paths], dtype=np.float64)
+    inc = np.diff(X, axis=1)                                          # (Nsim', S, n)
+    xt = X[:, :-1]
+    xbar = np.broadcast_to(xt.mean(axis=2, keepdims=True), xt.shape)
+    A = np.stack([np.ones(xt.size), xt.ravel(), xbar.ravel()], axis=1)
+    coef, *_ = np.linalg.lstsq(A, (inc / dt).ravel(), rcond=None)
+    return {'dt': float(dt), 'x_mean': float(X.mean()), 'x_std': max(float(X.std()), 1e-6),
+            'b_scale': max(float((A @ coef).std()), 1e-3), 's_scale': float(inc.std())}
+
+
+# ============================================================================
 # 1. The model
 # ============================================================================
 class PoolNet(nn.Module):
@@ -50,7 +72,7 @@ class PoolNet(nn.Module):
         """
         super().__init__()
         self.pi_pool = bool(pi_pool)
-        # fixed scale constants (from _stats_from)
+        # fixed scale constants (from compute_stats)
         self.dt = float(stats['dt'])
         self.x_mean, self.x_std = float(stats['x_mean']), float(stats['x_std'])    # standardize x -> z
         self.b_scale = float(stats['b_scale'])   # typical drift size: out0 = 1 means one typical drift
