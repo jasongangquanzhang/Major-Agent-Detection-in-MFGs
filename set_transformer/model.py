@@ -40,8 +40,16 @@ class PoolNet(nn.Module):
         mu = x + dt*b_scale*out0,   sig = s_scale*softplus(out1 + _SP1)
     """
 
-    def __init__(self, stats, d=32, n_seeds=2, hidden=64):
+    def __init__(self, stats, d=32, n_seeds=2, hidden=64, pi_pool=False):
+        """
+        pi_pool=True adds a belief-weighted pooling channel next to the PMA summary:
+            g_pi = sum_j pi_j * W_pi h_j        (B, d), LINEAR in pi
+        and feeds [h_j, g, g_pi, tau] to the head. The PMA can only weight agents through the raw
+        number pi_j inside h_j; g_pi moves toward agent j as soon as pi_j grows, even near uniform.
+        pi_pool=False is the original model (old checkpoints load unchanged).
+        """
         super().__init__()
+        self.pi_pool = bool(pi_pool)
         # fixed scale constants (from _stats_from)
         self.dt = float(stats['dt'])
         self.x_mean, self.x_std = float(stats['x_mean']), float(stats['x_std'])    # standardize x -> z
@@ -55,8 +63,11 @@ class PoolNet(nn.Module):
         self.Wk = nn.Linear(d, d, bias=False)
         self.Wv = nn.Linear(d, d, bias=False)
         self.log_temp = nn.Parameter(torch.zeros(()))   # learnable attention sharpness
-        # 3. head: [h_j, g, tau] -> (drift, sigma)
-        self.head = _mlp(d + n_seeds * d + 1, hidden, 2)
+        # 2b. optional belief-weighted pooling
+        if self.pi_pool:
+            self.Wpi = nn.Linear(d, d, bias=False)
+        # 3. head: [h_j, g, (g_pi), tau] -> (drift, sigma)
+        self.head = _mlp(d + n_seeds * d + (d if self.pi_pool else 0) + 1, hidden, 2)
         self.last_att = None
 
     def forward(self, x, pi, tau):
@@ -71,9 +82,13 @@ class PoolNet(nn.Module):
         att = torch.softmax(torch.einsum('sd,bnd->bsn', q, k) * scale, dim=-1)   # att[b,s,j] = softmax_j(⟨q_s, k[b,j]⟩·scale), Σ_j = 1 -> (B, S, n) 
         self.last_att = att.detach()                                          # copy for plots, no grad
         g = torch.einsum('bsn,bnd->bsd', att, v).reshape(B, -1)               # g[b,s] = Σ_j att[b,s,j]·v[b,j], then concat S -> (B, S*d)
-        # 3. head: broadcast g and tau to every agent
-        feat = torch.cat([h, g[:, None, :].expand(-1, n, -1),
-                          tau[:, None, None].expand(-1, n, 1)], dim=-1)       # (B, n, d+S*d+1)
+        # 3. head: broadcast g (and g_pi) and tau to every agent
+        parts = [h, g[:, None, :].expand(-1, n, -1)]
+        if self.pi_pool:
+            g_pi = torch.einsum('bn,bnd->bd', pi, self.Wpi(h))                # Σ_j pi_j W_pi h_j -> (B, d)
+            parts.append(g_pi[:, None, :].expand(-1, n, -1))
+        parts.append(tau[:, None, None].expand(-1, n, 1))
+        feat = torch.cat(parts, dim=-1)                                       # (B, n, d+S*d[+d]+1)
         out = self.head(feat)                                                 # (B, n, 2)
         mu = x + self.dt * self.b_scale * out[..., 0]
         sig = self.s_scale * F.softplus(out[..., 1] + _SP1) + 1e-8

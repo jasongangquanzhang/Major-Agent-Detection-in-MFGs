@@ -1,0 +1,49 @@
+{
+  "mfg": {
+    "T": 1.0,
+    "Ndt": 512,
+    "a_0": 2.5,
+    "sigma_0": 1.0,
+    "c_0": 0.0,
+    "epslon_0": 10.0,
+    "q_0": 1.0,
+    "a": 5.0,
+    "sigma": 1.0,
+    "c": 0.0,
+    "epslon": 1.5,
+    "q": 1.0,
+    "G": 0.5
+  },
+  "N_minor": 256,
+  "n_agents": 257,
+  "n_steps": 512,
+  "dt": 0.001953125,
+  "split_seeds": {
+    "train": [
+      1000,
+      1099
+    ],
+    "val": [
+      2000,
+      2009
+    ],
+    "test": [
+      0,
+      49
+    ]
+  },
+  "split_sizes": {
+    "train": 100,
+    "val": 10,
+    "test": 50
+  },
+  "eval_split": "test",
+  "layout": "X[r, agent, time], agent rows shuffled; all labels in labels/labels.npz (eval.py only); labels/train_major.npz = train majors for supervised training",
+  "sha256": {
+    "train.npz": "08e4f37706603ba7bbc6222fdd1457fac082d0dc14b0a71f8a44b4049ae6b98e",
+    "val.npz": "c97ce27801c0482fd096afe3ce7a6d3660c879bc307c42ba867e6d2b19aeca9f",
+    "test.npz": "86715ebf9c4bf8496ef1999c70d5f80d3c3bf829056e8279f9f074436a53bda4",
+    "labels/labels.npz": "6f6c752d76277bb900ed4938b61a36a6c633500d64e710541ab45613021bd4eb",
+    "labels/train_major.npz": "372ba9e687ca2eaea43b51a663f9a751b11087bb5c9d4dcd446d857f20ef1f92"
+  }
+}

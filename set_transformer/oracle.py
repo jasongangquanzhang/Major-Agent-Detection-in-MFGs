@@ -128,3 +128,47 @@ def rw_loglik(X, sig):
     X = np.asarray(X)
     lp = -0.5 * (np.diff(X, axis=1) / sig) ** 2 - np.log(sig) - 0.5 * LOG_2PI
     return lp.sum(), lp.size
+
+
+# ----------------------------------------------------------------------------
+# Benchmark entry point: accuracy upper bound on data/ (no labels read here)
+# ----------------------------------------------------------------------------
+def oracle_posterior(mfg, X):
+    """
+    X : (P, n, L) agent-major. Enumerate all n hypotheses with the X-only Riccati likelihood.
+    returns pi (P, n) = posterior under a uniform prior = softmax(ll),
+            nll (P,)  = -ll[MAP] per transition per agent (same unit as Estimator.nll),
+            margin (P,) = ll[MAP] - ll[runner-up] in nats.
+    """
+    P, n, L = X.shape
+    pis, nlls, margins = [], [], []
+    for r in range(P):
+        ll = oracle_enum_loglik(mfg, X[r])
+        z = np.exp(ll - ll.max())
+        pis.append(z / z.sum())
+        top2 = np.sort(ll)[-2:]
+        nlls.append(-top2[1] / ((L - 1) * n))
+        margins.append(top2[1] - top2[0])
+    return np.stack(pis), np.array(nlls), np.array(margins)
+
+
+def main():
+    import argparse, os, time
+    from bench_data import load_split, make_mfg
+    ap = argparse.ArgumentParser(description="X-only Riccati oracle on the benchmark test split.")
+    ap.add_argument('--out', default='preds/oracle_test.npz')
+    a = ap.parse_args()
+
+    mfg = make_mfg()
+    X, seeds = load_split('test')
+    t0 = time.time()
+    pi, nll, margin = oracle_posterior(mfg, X)
+    os.makedirs(os.path.dirname(a.out) or '.', exist_ok=True)
+    np.savez(a.out, pi=pi, seeds=seeds, nll=float(nll.mean()), nll_path=nll, margin=margin)
+    print(f"oracle on test: {len(X)} paths in {time.time() - t0:.1f}s -> {a.out}")
+    print(f"  MAP margin (nats): min {margin.min():.1f}  median {np.median(margin):.1f}  max {margin.max():.1f}")
+    print(f"  nll (MAP) {nll.mean():.6f}")
+
+
+if __name__ == '__main__':
+    main()

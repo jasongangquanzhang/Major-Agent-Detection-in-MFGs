@@ -148,11 +148,11 @@ def noisy_beliefs(pi, gen, eps=(0.0, 0.5), **kw):
 class Estimator:
 
     # ------------------------------------------------------------- 1. build / load
-    def __init__(self, stats, d=32, hidden=64, n_seeds=2, device='cpu', seed=0):
-        self.cfg = dict(stats=stats, d=d, hidden=hidden, n_seeds=n_seeds, seed=seed)
+    def __init__(self, stats, d=32, hidden=64, n_seeds=2, device='cpu', seed=0, pi_pool=False):
+        self.cfg = dict(stats=stats, d=d, hidden=hidden, n_seeds=n_seeds, seed=seed, pi_pool=pi_pool)
         self.device = torch.device(device)
         torch.manual_seed(seed)
-        self.net = PoolNet(stats, d=d, n_seeds=n_seeds, hidden=hidden).to(self.device)
+        self.net = PoolNet(stats, d=d, n_seeds=n_seeds, hidden=hidden, pi_pool=pi_pool).to(self.device)
         self.gen = torch.Generator().manual_seed(seed)              # all sampling (CPU generator)
         self.history = []
 
@@ -265,22 +265,31 @@ class Estimator:
         return out if per_path else float(out.mean())
 
     def identify(self, X, n_steps=150, lam=110.0, lr=0.05, theta_noise=0.01,
-                 time_batch=128, chunk=4):
+                 time_batch=128, chunk=4, theta0=None, optimizer='adam'):
         """
-        Model frozen. For every path find pi = softmax(theta) by Adam on theta, starting near uniform:
+        Model frozen. For every path find pi = softmax(theta) by gradient steps on theta:
             maximize  J_r(pi_r) - lam_s * H(pi_r) / log n
             J_r   = (S/Tp) * sum over Tp random time steps and all agents of log N(x_{t+1}; mu, sig^2)
             lam_s = lam * min(1, s / (n_steps/2))        (entropy weight ramps up over the first half)
         X: (Nsim, Ndt, n). Returns pi (Nsim, n) as numpy.
+        theta0    : (Nsim, n) starting logits added to the noise, or None (= near uniform start)
+        optimizer : 'adam'  Adam(lr)
+                    'ngd'   theta -= lr * grad / max_j |grad_j|   per path (L-inf normalized GD:
+                            the steepest agent moves lr, the others in proportion to their gradient)
+        The noise draw and the time subsamples use self.gen identically for every theta0 / optimizer.
         TODO(open question): uniform time subsampling may be noisy if the signal sits near terminal time.
         """
+        assert optimizer in ('adam', 'ngd'), optimizer
         Nsim, Ndt, n = X.shape
         S = Ndt - 1
         for p in self.net.parameters():
             p.requires_grad_(False)
         self.net.eval()
-        theta = (torch.randn(Nsim, n, generator=self.gen) * theta_noise).to(self.device).requires_grad_(True)
-        opt = torch.optim.Adam([theta], lr=lr)
+        theta = (torch.randn(Nsim, n, generator=self.gen) * theta_noise).to(self.device)
+        if theta0 is not None:
+            theta = theta + torch.as_tensor(theta0, dtype=theta.dtype, device=self.device)
+        theta.requires_grad_(True)
+        opt = torch.optim.Adam([theta], lr=lr) if optimizer == 'adam' else None
         log_n = math.log(n)
         try:
             for s in range(n_steps):
@@ -288,7 +297,7 @@ class Estimator:
                 Tp = S if time_batch is None else min(time_batch, S) # how many time steps to subsample for each path
                 tidx = torch.randperm(S, generator=self.gen)[:Tp].to(self.device) # randomly select Tp time steps for each path
                 tau = tidx.float() / S
-                opt.zero_grad()
+                theta.grad = None
                 for r0 in range(0, Nsim, chunk):                       # chunks only to save memory
                     r1 = min(r0 + chunk, Nsim)
                     c = r1 - r0   # chunk (aka batch) size, one iteration runs for c realizations
@@ -300,7 +309,12 @@ class Estimator:
                     J = gauss_lp(y.reshape(c * Tp, n), mu, sig).view(c, Tp * n).sum(1) * (S / Tp)
                     H = -(pi * torch.log(pi + 1e-12)).sum(1) / log_n
                     (-(J - lam_s * H).sum()).backward()
-                opt.step()
+                if opt is not None:
+                    opt.step()
+                else:
+                    with torch.no_grad():
+                        g = theta.grad
+                        theta -= lr * g / g.abs().amax(dim=1, keepdim=True).clamp_min(1e-30)
         finally:
             for p in self.net.parameters():
                 p.requires_grad_(True)
