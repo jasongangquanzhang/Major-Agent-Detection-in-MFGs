@@ -21,7 +21,7 @@ import time
 
 import numpy as np
 
-from data import DT, load, load_train_major
+from data import DATASET, DT, load, load_train_major
 from estimator import Estimator, PathData
 from eval import env_fit
 from experiment import (BATCH, DEVICE, FLOOR, ID_LR, LAMS, LR, RUNS, THETA_NOISE, TIME_BATCH,
@@ -36,6 +36,13 @@ def main():
     ap.add_argument('--lam', type=float, default=0.0, help='entropy weight in the identity step')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--tag', default='unsup_gpi')
+    ap.add_argument('--n_seeds', type=int, default=2, help='PMA seeds of PoolNet')
+    ap.add_argument('--arch', default='pool', choices=['pool', 'lin'],
+                    help='pool: PoolNet + g_pi;  lin: LinearNet (linear in the states)')
+    ap.add_argument('--linear', action='store_true', help='PoolNet with every GELU -> identity')
+    ap.add_argument('--d', type=int, default=32, help='width of the agent embedding')
+    ap.add_argument('--hidden', type=int, default=64, help='width of the MLP hidden layers')
+    ap.add_argument('--no_gpi', action='store_true', help='ablation: PoolNet without the g_pi channel')
     a = ap.parse_args()
     run = f'{RUNS}/{a.tag}_seed{a.seed}'
     os.makedirs(RUNS, exist_ok=True)
@@ -43,7 +50,9 @@ def main():
     Xtr, seeds_tr = load('train')
     X = PathData.from_numpy(Xtr, device=DEVICE).X                        # (P, L, n) time-major
     P, _, n = X.shape
-    est = Estimator.init_from_train(X, DT, device=DEVICE, seed=a.seed, pi_pool=True)
+    est = Estimator.init_from_train(X, DT, device=DEVICE, seed=a.seed, pi_pool=not a.no_gpi,
+                                    n_seeds=a.n_seeds, arch=a.arch, linear=a.linear, d=a.d, hidden=a.hidden)
+    has_pma = hasattr(est.net, 'seeds')                                  # LinearNet has no PMA
 
     major_LOG = load_train_major()                                       # logging only
     hist, seeds_hist, t0 = [], [], time.time()
@@ -57,15 +66,19 @@ def main():
                'acc_LOG': float((p.argmax(1) == major_LOG).mean()),
                'pi_true_mean_LOG': float(p_true.mean()),
                'pi_true_over_uniform_LOG': float(p_true.mean() * n),
-               **pma_stats(est.net, X, pi, major_LOG),                  # what the 2 PMA seeds attend to
+               **(pma_stats(est.net, X, pi, major_LOG) if has_pma else {}),  # what the PMA seeds attend to
                'sec': round(time.time() - t0, 1)}
         hist.append(rec)
-        seeds_hist.append(est.net.seeds.detach().cpu().numpy())          # raw seed vectors (S, d)
+        if has_pma:
+            seeds_hist.append(est.net.seeds.detach().cpu().numpy())      # raw seed vectors (S, d)
         if k % 5 == 0 or k == 1:
             print(f"iter {k:3d}  train_nll {nll:.6f}  max_pi {rec['max_pi_mean']:.4f}  "
                   f"H {rec['entropy_norm_mean']:.3f}  | LOG acc {rec['acc_LOG']:.2f}  "
-                  f"pi_true x n {rec['pi_true_over_uniform_LOG']:.2f}  | att H {rec['att_H0']:.3f}/{rec['att_H1']:.3f} "
-                  f"top {rec['att_top0']:.3f}/{rec['att_top1']:.3f}  ({rec['sec']:.0f}s)", flush=True)
+                  f"pi_true x n {rec['pi_true_over_uniform_LOG']:.2f}"
+                  + (("  | att H " + '/'.join(f"{rec[f'att_H{s}']:.3f}" for s in range(a.n_seeds))
+                      + "  top " + '/'.join(f"{rec[f'att_top{s}']:.3f}" for s in range(a.n_seeds)))
+                     if has_pma else '')
+                  + f"  ({rec['sec']:.0f}s)", flush=True)
 
     theta = est.fit_unsupervised(X, a.K, a.n_id, a.n_env, lam=a.lam, batch_size=BATCH, lr=LR,
                                  id_lr=ID_LR, theta_noise=THETA_NOISE, time_batch=TIME_BATCH,
@@ -76,7 +89,8 @@ def main():
         w.writeheader()
         w.writerows(hist)
     est.save(f'{run}.pt')
-    np.save(f'{run}_pma_seeds.npy', np.stack(seeds_hist))               # (K, S, d)
+    if has_pma:
+        np.save(f'{run}_pma_seeds.npy', np.stack(seeds_hist))           # (K, S, d)
     np.savez(f'{run}_theta.npz', theta=theta.cpu().numpy(), seeds=seeds_tr)
 
     fit = env_fit(est)
@@ -85,7 +99,9 @@ def main():
     for lam in LAMS:
         identify_and_score(est, test, seeds, f'{a.tag}_seed{a.seed}_lam{lam:g}', 'results/main.csv',
                            lam, ckpt=f'{run}.pt', **fit,
-                           train=f'unsupervised K={a.K} n_id={a.n_id} n_env={a.n_env} lam_id={a.lam}',
+                           train=f'unsupervised K={a.K} n_id={a.n_id} n_env={a.n_env} lam_id={a.lam} '
+                                 f'arch={a.arch} linear={a.linear} n_seeds={a.n_seeds} d={a.d} hidden={a.hidden} '
+                                 f'g_pi={not a.no_gpi} data={DATASET}',
                            train_acc_LOG=hist[-1]['acc_LOG'])
 
 

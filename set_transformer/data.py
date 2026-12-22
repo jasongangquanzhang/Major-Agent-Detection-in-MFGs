@@ -2,6 +2,8 @@
 data.py -- all of the data: simulate it once, then load it.
 
     python data.py                 # build data/ once (refuses if data/ already exists)
+    MFG_DATA=data_nl python data.py   # build the nonlinear benchmark data_nl/ (NonlinearMFG)
+    MFG_DATA=data_nl python e5_unsup.py ...   # every module then reads data_nl/ instead of data/
     X, seeds = load('train')       # X (P, n, L) float64, X[r, j, t] = agent j of path r at time t
     major = load_train_major()     # TRAIN majors only, for supervised training of f
 
@@ -21,9 +23,15 @@ import sys
 
 import numpy as np
 
-from mfg import MFG, MFG_config
+from mfg import MFG, MFG_config, NonlinearMFG
 
-DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
+# ---- which benchmark: data/ (LQG, default) or another entry of DATASETS, chosen by $MFG_DATA
+DATASETS = {'data': (MFG, {}),                                               # the LQG benchmark
+            'data_nl': (NonlinearMFG, dict(s=0.2, w=0.5, beta=2.0, beta0=0.0))}  # nonlinear dynamics
+DATASET = os.environ.get('MFG_DATA', 'data')
+if DATASET not in DATASETS:
+    sys.exit(f"MFG_DATA={DATASET!r} is not one of {list(DATASETS)}")
+DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), DATASET)
 
 # ---- the fixed benchmark (Section 6 regime, G = 0.5)
 G, A = 0.5, 5.0
@@ -48,10 +56,16 @@ def simulate(mfg: MFG, n_minor: int, seed: int):
     return X[perm], int(np.where(perm == 0)[0][0]), xbar[0]
 
 
+def make_mfg():
+    """The simulator of the chosen benchmark (an MFG or a subclass), ODEs not yet solved."""
+    cls, extra = DATASETS[DATASET]
+    return cls(MFG_config(**MFG_PARAMS), **extra)
+
+
 def build():
     if os.path.exists(DATA):
         sys.exit(f"{DATA} already exists; the data is fixed. Delete it by hand to rebuild.")
-    mfg = MFG(MFG_config(**MFG_PARAMS))
+    mfg = make_mfg()
     os.makedirs(os.path.join(DATA, 'labels'))
     labels = {}
     for split, seeds in SPLIT_SEEDS.items():
@@ -64,7 +78,8 @@ def build():
     np.savez(os.path.join(DATA, 'labels', 'train_major.npz'),
              major=labels['train_major'], seeds=labels['train_seeds'])
     with open(os.path.join(DATA, 'config.json'), 'w') as f:
-        json.dump({'mfg': MFG_PARAMS, 'N_minor': N_MINOR, 'dt': DT,
+        json.dump({'simulator': DATASETS[DATASET][0].__name__, 'simulator_extra': DATASETS[DATASET][1],
+                   'mfg': MFG_PARAMS, 'N_minor': N_MINOR, 'dt': DT,
                    'split_seeds': {k: [v[0], v[-1]] for k, v in SPLIT_SEEDS.items()}}, f, indent=2)
 
 

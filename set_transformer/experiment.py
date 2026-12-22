@@ -50,15 +50,18 @@ def test_set():
     return PathData.from_numpy(X, device=DEVICE), seeds
 
 
-def get_model(name, pi_pool, seed=SEED, eps=0.0, train=None):
-    """Load runs/{name}_eps{eps}_seed{seed}.pt, or train it (supervised) and save it."""
+def get_model(name, pi_pool, seed=SEED, eps=0.0, train=None, **net_kw):
+    """
+    Load runs/{name}_eps{eps}_seed{seed}.pt, or train it (supervised) and save it.
+    net_kw go to Estimator (e.g. arch='lin', linear=True); they are NOT checked against a loaded ckpt.
+    """
     ckpt = f'{RUNS}/{name}_eps{eps:g}_seed{seed}.pt'
     if os.path.exists(ckpt):
         print('load', ckpt, flush=True)
         return Estimator.load(ckpt, device=DEVICE), ckpt
     if train is None:
         train = train_set()
-    est = Estimator.init_from_train(train.X, DT, device=DEVICE, seed=seed, pi_pool=pi_pool)
+    est = Estimator.init_from_train(train.X, DT, device=DEVICE, seed=seed, pi_pool=pi_pool, **net_kw)
     t0 = time.time()
     est.fit_supervised(train, N_STEPS, BATCH, LR, belief=partial(noisy_beliefs, eps=eps, floor=FLOOR))
     print(f'trained {ckpt} in {time.time() - t0:.0f}s', flush=True)
@@ -67,14 +70,15 @@ def get_model(name, pi_pool, seed=SEED, eps=0.0, train=None):
     return est, ckpt
 
 
-def identify_and_score(est, test, seeds, tag, out, lam, id_seed=ID_SEED, **extra):
+def identify_and_score(est, test, seeds, tag, out, lam, id_seed=ID_SEED, id_steps=ID_STEPS,
+                       time_batch=TIME_BATCH, **extra):
     """Identify pi on test from near-uniform, score it with eval.py, append one row to `out`."""
     est.gen.manual_seed(id_seed)
     t0 = time.time()
-    pi = est.identify(test.X, ID_STEPS, lam, ID_LR, THETA_NOISE, TIME_BATCH)
+    pi = est.identify(test.X, id_steps, lam, ID_LR, THETA_NOISE, time_batch)
     res = evaluate(pi, est=est, seeds=seeds)
     append_results({'tag': tag, 'time': time.strftime('%Y-%m-%d %H:%M'), 'lam': lam,
-                    'id_seed': id_seed, **extra, **res,
+                    'id_seed': id_seed, 'id_steps': id_steps, 'time_batch': time_batch, **extra, **res,
                     'identify_sec': round(time.time() - t0, 1)}, out)
     print(f"{tag:26s} acc {res['accuracy']:.2f}  rank med {res['median_rank_true']:.0f} "
           f"mean {res['mean_rank_true']:.1f}  test_nll {res['test_nll']:.6f}  "

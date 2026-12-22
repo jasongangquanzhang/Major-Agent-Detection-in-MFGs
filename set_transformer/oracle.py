@@ -145,7 +145,8 @@ def oracle_posterior(mfg, X):
     P, n, L = X.shape
     pis, nlls, margins = [], [], []
     for r in range(P):
-        ll = oracle_enum_loglik(mfg, X[r])
+        # a simulator with its own exact likelihood (e.g. NonlinearMFG) provides enum_loglik
+        ll = mfg.enum_loglik(X[r]) if hasattr(mfg, 'enum_loglik') else oracle_enum_loglik(mfg, X[r])
         z = np.exp(ll - ll.max())
         pis.append(z / z.sum())
         top2 = np.sort(ll)[-2:]
@@ -156,9 +157,8 @@ def oracle_posterior(mfg, X):
 
 def true_mfg():
     """The TRUE model of the benchmark, ODEs solved. Oracle only; learners must not use it."""
-    from data import MFG_PARAMS
-    from mfg import MFG, MFG_config
-    mfg = MFG(MFG_config(**MFG_PARAMS))
+    from data import make_mfg
+    mfg = make_mfg()                         # MFG, or the subclass of the chosen benchmark ($MFG_DATA)
     mfg.solve_ODE()
     return mfg
 

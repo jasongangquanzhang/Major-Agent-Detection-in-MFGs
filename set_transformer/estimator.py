@@ -27,7 +27,7 @@ from functools import partial
 import numpy as np
 import torch
 
-from model import HALF_LOG_2PI, PoolNet, compute_stats
+from model import HALF_LOG_2PI, LinearNet, PoolNet, compute_stats
 
 
 def gauss_lp(y, mu, sig):
@@ -129,11 +129,20 @@ def noisy_beliefs(pi, gen, eps=(0.0, 0.5), **kw):
 class Estimator:
     """Holds f (self.net) and the random generator used by every step (self.gen)."""
 
-    def __init__(self, stats, d=32, hidden=64, n_seeds=2, device='cpu', seed=0, pi_pool=False):
-        self.cfg = dict(stats=stats, d=d, hidden=hidden, n_seeds=n_seeds, seed=seed, pi_pool=pi_pool)
+    def __init__(self, stats, d=32, hidden=64, n_seeds=2, device='cpu', seed=0, pi_pool=False,
+                 linear=False, arch='pool', rank=8, lin_pi_n=True):
+        """arch='pool': PoolNet (linear=True: no GELU);  arch='lin': LinearNet (linear in the states)."""
+        self.cfg = dict(stats=stats, d=d, hidden=hidden, n_seeds=n_seeds, seed=seed, pi_pool=pi_pool,
+                        linear=linear, arch=arch, rank=rank, lin_pi_n=lin_pi_n)
         self.device = torch.device(device)
         torch.manual_seed(seed)                                     # initial weights of f
-        self.net = PoolNet(stats, d=d, n_seeds=n_seeds, hidden=hidden, pi_pool=pi_pool).to(self.device)
+        if arch == 'pool':
+            net = PoolNet(stats, d=d, n_seeds=n_seeds, hidden=hidden, pi_pool=pi_pool, linear=linear)
+        elif arch == 'lin':
+            net = LinearNet(stats, hidden=hidden, rank=rank, pi_n=lin_pi_n)
+        else:
+            raise ValueError(f"arch must be 'pool' or 'lin', got {arch!r}")
+        self.net = net.to(self.device)
         self.gen = torch.Generator().manual_seed(seed)              # all sampling (CPU generator)
 
     @classmethod

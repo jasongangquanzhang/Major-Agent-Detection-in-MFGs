@@ -11,17 +11,17 @@ HALF_LOG_2PI = 0.5 * math.log(2 * math.pi)
 _SP1 = math.log(math.e - 1.0)
 
 
-def _mlp(d_in, hidden, d_out):
+def _mlp(d_in, hidden, d_out, act=nn.GELU):
     """
-    Two-hidden-layer GELU MLP:  d_in -> hidden -> hidden -> d_out.
+    Two-hidden-layer GELU MLP:  d_in -> hidden -> hidden -> d_out.  (act=nn.Identity: a linear map)
 
     The LAST layer (weight and bias) is zero-initialized, so at init the network outputs exactly 0
     for every input. Inside PoolNet this means drift = 0 and sigma = s_scale, i.e. the untrained
     model is a pure random walk  x_{t+1} = x_t + s_scale * eps  whose step size already matches the
     empirical increment std. Training starts from this sensible baseline instead of random outputs.
     """
-    net = nn.Sequential(nn.Linear(d_in, hidden), nn.GELU(),
-                        nn.Linear(hidden, hidden), nn.GELU(),
+    net = nn.Sequential(nn.Linear(d_in, hidden), act(),
+                        nn.Linear(hidden, hidden), act(),
                         nn.Linear(hidden, d_out))
     nn.init.zeros_(net[-1].weight)
     nn.init.zeros_(net[-1].bias)
@@ -62,13 +62,15 @@ class PoolNet(nn.Module):
         mu = x + dt*b_scale*out0,   sig = s_scale*softplus(out1 + _SP1)
     """
 
-    def __init__(self, stats, d=32, n_seeds=2, hidden=64, pi_pool=False):
+    def __init__(self, stats, d=32, n_seeds=2, hidden=64, pi_pool=False, linear=False):
         """
         pi_pool=True adds a belief-weighted pooling channel next to the PMA summary:
             g_pi = sum_j pi_j * W_pi h_j        (B, d), LINEAR in pi
         and feeds [h_j, g, g_pi, tau] to the head. The PMA can only weight agents through the raw
         number pi_j inside h_j; g_pi moves toward agent j as soon as pi_j grows, even near uniform.
         pi_pool=False is the original model (old checkpoints load unchanged).
+        linear=True replaces every GELU (embed and head) by the identity: embed and head become
+        linear maps. What stays nonlinear: the PMA softmax and the products pi*h inside g_pi.
         """
         super().__init__()
         self.pi_pool = bool(pi_pool)
@@ -78,7 +80,8 @@ class PoolNet(nn.Module):
         self.b_scale = float(stats['b_scale'])   # typical drift size: out0 = 1 means one typical drift
         self.s_scale = float(stats['s_scale'])   # std of one-step increments: sigma at init
         # 1. embed: (z_j, pi_j) -> h_j
-        self.embed = nn.Sequential(nn.Linear(2, d), nn.GELU(), nn.Linear(d, d))
+        act = nn.Identity if linear else nn.GELU
+        self.embed = nn.Sequential(nn.Linear(2, d), act(), nn.Linear(d, d))
         # 2. PMA: S seeds as queries, agents as keys/values
         self.seeds = nn.Parameter(torch.randn(n_seeds, d) / math.sqrt(d))
         self.Wq = nn.Linear(d, d, bias=False)
@@ -89,7 +92,7 @@ class PoolNet(nn.Module):
         if self.pi_pool:
             self.Wpi = nn.Linear(d, d, bias=False)
         # 3. head: [h_j, g, (g_pi), tau] -> (drift, sigma)
-        self.head = _mlp(d + n_seeds * d + (d if self.pi_pool else 0) + 1, hidden, 2)
+        self.head = _mlp(d + n_seeds * d + (d if self.pi_pool else 0) + 1, hidden, 2, act=act)
         self.last_att = None
 
     def forward(self, x, pi, tau):
@@ -116,3 +119,54 @@ class PoolNet(nn.Module):
         sig = self.s_scale * F.softplus(out[..., 1] + _SP1) + 1e-8
         return mu, sig
 
+
+
+# ============================================================================
+# 2. A model that is LINEAR in the states (for the LQG check)
+# ============================================================================
+class LinearNet(nn.Module):
+    """
+    One-step transition, linear in the states x and permutation-equivariant (pi moves with its agent).
+    The general such map is
+        drift_j = alpha(t, pi_j) z_j + sum_{k != j} w(t, pi_j, pi_k) z_k + delta(t, pi_j)
+    (z = standardized x). Nothing about HOW the others act on agent j is chosen by hand: the kernel w
+    is learned; w = const gives the mean field, w ~ pi_k gives "the believed major's state".
+    w is represented by a rank-R expansion  w = sum_r u_r(t, pi_j) v_r(t, pi_k)  (O(n) per step):
+        sum_{k != j} w z_k = sum_r u_r(j) * (sum_k v_r(k) z_k - v_r(j) z_j)      (divided by n-1)
+    alpha, delta, u_r and the noise level sigma(t, pi_j) come from one MLP of (t, pi_j); v_r from
+    another. Both MLPs see only (t, pi) and never a state, so the drift is exactly linear in x;
+    the coefficients may still vary with time and with the role (pi), as in the LQG model.
+    Same interface and output units as PoolNet; no PMA (no seeds, last_att = None).
+
+    pi_n=True: the MLPs see n*pi (belief relative to uniform: 1 at uniform, n at one-hot) instead of
+    pi. Needed because the interaction is divided by n-1: reading ONE agent's state at O(1) weight
+    needs w ~ n times larger on that agent, which an MLP of pi in [0, 1] can hardly produce
+    (pi_n=False, 2026-12-09: the alternation then picked the agent closest to the crowd mean).
+    """
+
+    def __init__(self, stats, hidden=64, rank=8, pi_n=True):
+        super().__init__()
+        self.pi_n = bool(pi_n)
+        self.dt = float(stats['dt'])
+        self.x_mean, self.x_std = float(stats['x_mean']), float(stats['x_std'])
+        self.b_scale = float(stats['b_scale'])
+        self.s_scale = float(stats['s_scale'])
+        self.coef = _mlp(2, hidden, 3 + rank)               # (alpha, delta, sigma_raw, u_1..u_R), zero at init
+        self.vnet = nn.Sequential(nn.Linear(2, hidden), nn.GELU(),   # v_1..v_R, random init (not zero:
+                                  nn.Linear(hidden, hidden), nn.GELU(),  #  u*v would start at a saddle)
+                                  nn.Linear(hidden, rank))
+        self.last_att = None
+
+    def forward(self, x, pi, tau):
+        B, n = x.shape
+        z = (x - self.x_mean) / self.x_std                                    # (B, n)
+        p = pi * n if self.pi_n else pi
+        inp = torch.stack([tau[:, None].expand(B, n), p], dim=-1)             # (B, n, 2): (t, pi_j)
+        c = self.coef(inp)                                                    # (B, n, 3+R)
+        alpha, delta, s_raw, u = c[..., 0], c[..., 1], c[..., 2], c[..., 3:]
+        vz = self.vnet(inp) * z[..., None]                                    # v_r(k) z_k   (B, n, R)
+        others = vz.sum(1, keepdim=True) - vz                                 # sum over k != j
+        out0 = alpha * z + (u * others).sum(-1) / (n - 1) + delta
+        mu = x + self.dt * self.b_scale * out0
+        sig = self.s_scale * F.softplus(s_raw + _SP1) + 1e-8
+        return mu, sig
